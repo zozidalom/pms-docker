@@ -4,7 +4,7 @@ image:
   registry: index.docker.io
   repository: plexinc/pms-docker
   # -- If unset use "latest"
-  tag: "1.41.6.9685-d301f511a"
+  tag: "1.43.0.10492-121068a07"
   sha: ""
   pullPolicy: IfNotPresent
 
