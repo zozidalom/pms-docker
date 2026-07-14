@@ -58,8 +58,8 @@ COPY root/ /
 
 # Save version and install
 ARG PLEX_DISTRO=debian
-ARG TAG=beta
-ARG URL=
+ARG TAG=1.43.3.10828-00f62d37d
+ARG URL=https://downloads.plex.tv/plex-media-server-new/1.43.3.10828-00f62d37d/debian/plexmediaserver_1.43.3.10828-00f62d37d_amd64.deb
 RUN /installBinary.sh
 
 HEALTHCHECK --interval=5s --timeout=2s --retries=20 CMD /healthcheck.sh || exit 1
