@@ -1,0 +1,153 @@
+#!/usr/bin/with-contenv bash
+
+set -euo pipefail
+
+qbt_url="${QBT_URL:-http://qbittorrent.qbittorrent.svc.cluster.local:8080}"
+plex_url="${PLEX_URL:-http://127.0.0.1:32400}"
+poll_seconds="${SCAN_WATCHER_POLL_SECONDS:-60}"
+quiet_seconds="${SCAN_WATCHER_QUIET_SECONDS:-300}"
+scan_gap_seconds="${SCAN_WATCHER_SCAN_GAP_SECONDS:-180}"
+max_files="${PLEX_TARGET_SCAN_MAX_FILES:-200}"
+state_dir="${SCAN_WATCHER_STATE_DIR:-/tmp/plex-scan-watcher}"
+prefs="${PLEX_PREFERENCES_FILE:-/config/Library/Application Support/Plex Media Server/Preferences.xml}"
+dry_run="${SCAN_WATCHER_DRY_RUN:-0}"
+
+mkdir -p "$state_dir"
+seen_file="$state_dir/seen"
+initialized_file="$state_dir/initialized"
+snapshot_file="$state_dir/snapshot.json"
+touch "$seen_file"
+
+log() {
+  printf 'plex-scan-watcher: %s\n' "$*"
+}
+
+mark_seen() {
+  local hash="$1"
+  grep -Fxq "$hash" "$seen_file" 2>/dev/null || printf '%s\n' "$hash" >>"$seen_file"
+}
+
+map_path() {
+  local source_path="$1"
+  case "$source_path" in
+    "/mnt/hdd/TV Shows/"*) printf '3\t/data/tvshows/%s\n' "${source_path#/mnt/hdd/TV Shows/}" ;;
+    "/downloads/TV Shows/"*) printf '3\t/data/tvshows/%s\n' "${source_path#/downloads/TV Shows/}" ;;
+    "/mnt/hdd/Movies/"*) printf '1\t/data/movies/%s\n' "${source_path#/mnt/hdd/Movies/}" ;;
+    "/downloads/Movies/"*) printf '1\t/data/movies/%s\n' "${source_path#/downloads/Movies/}" ;;
+    *) return 1 ;;
+  esac
+}
+
+while true; do
+  if ! curl -fsS --connect-timeout 5 --max-time 20 \
+    "$qbt_url/api/v2/torrents/info?filter=completed" -o "${snapshot_file}.new"; then
+    log "qBittorrent unavailable; retrying"
+    sleep "$poll_seconds"
+    continue
+  fi
+  mv -f "${snapshot_file}.new" "$snapshot_file"
+
+  if [[ ! -e "$initialized_file" ]]; then
+    jq -r '.[] | select(.progress == 1) | .hash' "$snapshot_file" | sort -u >"${seen_file}.new"
+    mv -f "${seen_file}.new" "$seen_file"
+    touch "$initialized_file"
+    log "baseline recorded count=$(wc -l <"$seen_file"); no existing torrent scanned"
+    sleep "$poll_seconds"
+    continue
+  fi
+
+  now="$(date +%s)"
+  triggered=0
+  while IFS=$'\t' read -r hash completion_on content_path; do
+    [[ -n "$hash" ]] || continue
+    grep -Fxq "$hash" "$seen_file" && continue
+    [[ "$completion_on" =~ ^[0-9]+$ ]] || continue
+    (( now - completion_on >= quiet_seconds )) || continue
+
+    if ! mapped="$(map_path "$content_path")"; then
+      log "skip unsupported path hash=$hash"
+      mark_seen "$hash"
+      continue
+    fi
+    IFS=$'\t' read -r section target <<<"$mapped"
+
+    if [[ -f "$target" ]]; then
+      target="$(dirname -- "$target")"
+    fi
+    canonical="$(realpath -e -- "$target" 2>/dev/null || true)"
+    expected_root="/data/tvshows"
+    [[ "$section" == "1" ]] && expected_root="/data/movies"
+    case "$canonical" in
+      "$expected_root"/*) ;;
+      *)
+        log "skip invalid mapped path hash=$hash"
+        mark_seen "$hash"
+        continue
+        ;;
+    esac
+
+    if find "$canonical" -type l -print -quit 2>/dev/null | grep -q .; then
+      log "skip symlinked target hash=$hash"
+      mark_seen "$hash"
+      continue
+    fi
+
+    file_count=0
+    latest_mtime=0
+    while IFS= read -r -d '' candidate; do
+      file_count=$((file_count + 1))
+      if (( file_count > max_files )); then
+        break
+      fi
+      mtime="$(stat -c %Y "$candidate" 2>/dev/null || printf 0)"
+      (( mtime > latest_mtime )) && latest_mtime="$mtime"
+    done < <(find "$canonical" -type f -print0 2>/dev/null)
+
+    if (( file_count > max_files )); then
+      log "skip file cap hash=$hash files>$max_files"
+      mark_seen "$hash"
+      continue
+    fi
+    (( now - latest_mtime >= quiet_seconds )) || continue
+
+    token="$(xmlstarlet sel -T -t -v '/Preferences/@PlexOnlineToken' "$prefs" 2>/dev/null || true)"
+    if [[ -z "$token" ]]; then
+      log "Plex token unavailable; retrying"
+      break
+    fi
+
+    if [[ "$dry_run" == "1" ]]; then
+      log "DRY_RUN section=$section directory=$canonical files=$file_count"
+      mark_seen "$hash"
+      triggered=1
+      break
+    fi
+
+    http_code="$(curl -sS -o /dev/null -w '%{http_code}' --get \
+      --connect-timeout 5 --max-time 30 \
+      -H "X-Plex-Token: $token" \
+      --data-urlencode "path=$canonical" \
+      "$plex_url/library/sections/$section/refresh" || true)"
+    if [[ "$http_code" == "200" ]]; then
+      mark_seen "$hash"
+      log "triggered section=$section directory=$canonical files=$file_count"
+      triggered=1
+      break
+    fi
+    log "Plex refresh failed http=$http_code hash=$hash; retrying"
+  done < <(
+    jq -r '
+      .[]
+      | select(.progress == 1 and .completion_on > 0)
+      | select(.category == "TV Shows" or .category == "Movies")
+      | [.hash, (.completion_on | tostring), .content_path]
+      | @tsv
+    ' "$snapshot_file" | sort -t$'\t' -k2,2n
+  )
+
+  if (( triggered == 1 )); then
+    sleep "$scan_gap_seconds"
+  else
+    sleep "$poll_seconds"
+  fi
+done

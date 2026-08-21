@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+real_scanner="${PLEX_SCANNER_REAL:-/usr/lib/plexmediaserver/Plex Media Scanner.real}"
+scan_timeout="${PLEX_TARGET_SCAN_TIMEOUT_SECONDS:-180}"
+analyze_timeout="${PLEX_ANALYZE_TIMEOUT_SECONDS:-120}"
+max_files="${PLEX_TARGET_SCAN_MAX_FILES:-200}"
+scan_roots="${PLEX_TARGET_SCAN_ROOTS:-/data/tvshows:/data/movies}"
+lock_file="${PLEX_TARGET_SCAN_LOCK_FILE:-/tmp/plex-targeted-scan.lock}"
+dry_run="${PLEX_SCANNER_GUARD_DRY_RUN:-0}"
+
+log() {
+  printf 'plex-scanner-guard: %s\n' "$*" >&2
+}
+
+deny() {
+  log "DENY $*"
+  exit 64
+}
+
+is_uint() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+if [[ ! -x "$real_scanner" ]]; then
+  deny "real scanner unavailable: $real_scanner"
+fi
+
+is_uint "$scan_timeout" || deny "invalid scan timeout"
+is_uint "$analyze_timeout" || deny "invalid analyze timeout"
+is_uint "$max_files" || deny "invalid file cap"
+(( scan_timeout > 0 && analyze_timeout > 0 && max_files > 0 )) || deny "limits must be positive"
+
+action=""
+directory=""
+item=""
+file=""
+expect=""
+safe_info=0
+
+for arg in "$@"; do
+  if [[ -n "$expect" ]]; then
+    case "$expect" in
+      directory) directory="$arg" ;;
+      item) item="$arg" ;;
+      file) file="$arg" ;;
+    esac
+    expect=""
+    continue
+  fi
+
+  case "$arg" in
+    --scan|-s) action="scan" ;;
+    --analyze|-a) action="analyze" ;;
+    --analyze-deeply|--analyze-loudness)
+      deny "heavy analysis action: $arg"
+      ;;
+    --generate|-g|--index|-b|--reset|-w|--add-section|-n|--del-section|-D)
+      deny "blocked action: $arg"
+      ;;
+    --directory|-d) expect="directory" ;;
+    --directory=*) directory="${arg#*=}" ;;
+    --item|-o) expect="item" ;;
+    --item=*) item="${arg#*=}" ;;
+    --file) expect="file" ;;
+    --file=*) file="${arg#*=}" ;;
+    --help|-h|--info|-i|--list|-l|--tree|-t|--files|-f) safe_info=1 ;;
+  esac
+done
+
+[[ -z "$expect" ]] || deny "missing value for --$expect"
+
+run_limited() {
+  local timeout_seconds="$1"
+  shift
+
+  if [[ "$dry_run" == "1" ]]; then
+    log "DRY_RUN action=$action"
+    return 0
+  fi
+
+  exec timeout -k 5s "${timeout_seconds}s" ionice -c3 nice -n19 "$real_scanner" "$@"
+}
+
+case "$action" in
+  analyze)
+    if [[ -n "$item" ]]; then
+      is_uint "$item" || deny "non-numeric item: $item"
+      log "ALLOW analyze item=$item"
+    elif [[ -n "$file" ]]; then
+      canonical_file="$(realpath -e -- "$file" 2>/dev/null)" || deny "missing analyze file"
+      allowed=0
+      IFS=':' read -r -a roots <<<"$scan_roots"
+      for root in "${roots[@]}"; do
+        canonical_root="$(realpath -e -- "$root" 2>/dev/null)" || continue
+        case "$canonical_file" in
+          "$canonical_root"/*) allowed=1; break ;;
+        esac
+      done
+      [[ "$allowed" -eq 1 ]] || deny "analyze file outside media roots"
+      log "ALLOW analyze file=$canonical_file"
+    else
+      deny "analyze without item/file target"
+    fi
+    run_limited "$analyze_timeout" "$@"
+    ;;
+
+  scan)
+    [[ -n "$directory" ]] || deny "unscoped scan (no --directory)"
+    canonical_dir="$(realpath -e -- "$directory" 2>/dev/null)" || deny "missing scan directory"
+    [[ -d "$canonical_dir" ]] || deny "scan target is not directory"
+
+    allowed=0
+    IFS=':' read -r -a roots <<<"$scan_roots"
+    for root in "${roots[@]}"; do
+      canonical_root="$(realpath -e -- "$root" 2>/dev/null)" || continue
+      case "$canonical_dir" in
+        "$canonical_root"/*) allowed=1; break ;;
+      esac
+    done
+    [[ "$allowed" -eq 1 ]] || deny "scan target is root/outside allowlist: $canonical_dir"
+
+    if find "$canonical_dir" -type l -print -quit 2>/dev/null | grep -q .; then
+      deny "scan target contains symlink"
+    fi
+
+    file_count=0
+    while IFS= read -r -d '' _; do
+      file_count=$((file_count + 1))
+      (( file_count <= max_files )) || break
+    done < <(find "$canonical_dir" -type f -print0 2>/dev/null)
+    (( file_count <= max_files )) || deny "scan target exceeds file cap ($max_files)"
+
+    exec 9>"$lock_file"
+    flock -n 9 || deny "another targeted scan is active"
+    log "ALLOW scan directory=$canonical_dir files=$file_count"
+    run_limited "$scan_timeout" "$@"
+    ;;
+
+  "")
+    [[ "$safe_info" -eq 1 ]] || deny "unknown/unscoped scanner action"
+    run_limited 60 "$@"
+    ;;
+
+  *) deny "unsupported action: $action" ;;
+esac

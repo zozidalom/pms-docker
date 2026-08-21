@@ -1,0 +1,33 @@
+#!/usr/bin/with-contenv bash
+
+set -euo pipefail
+
+scanner="/usr/lib/plexmediaserver/Plex Media Scanner"
+real_scanner="/usr/lib/plexmediaserver/Plex Media Scanner.real"
+wrapper="/usr/local/lib/plex-scanner-guard/plex-media-scanner-wrapper"
+
+if [[ ! -f "$scanner" ]]; then
+  echo "plex-scanner-guard: scanner missing; refusing startup" >&2
+  exit 1
+fi
+
+if ! cmp -s "$scanner" "$wrapper"; then
+  install -o root -g root -m 0755 "$scanner" "${real_scanner}.new"
+  mv -f "${real_scanner}.new" "$real_scanner"
+fi
+
+if [[ ! -x "$real_scanner" ]]; then
+  echo "plex-scanner-guard: real scanner missing; refusing startup" >&2
+  exit 1
+fi
+
+install -o root -g root -m 0755 "$wrapper" "${scanner}.new"
+mv -f "${scanner}.new" "$scanner"
+
+PLEX_SCANNER_GUARD_DRY_RUN=1 "$scanner" --analyze --item 1 >/dev/null
+if PLEX_SCANNER_GUARD_DRY_RUN=1 "$scanner" --scan --section 1 >/dev/null 2>&1; then
+  echo "plex-scanner-guard: self-test allowed unscoped scan" >&2
+  exit 1
+fi
+
+echo "plex-scanner-guard: installed; unscoped scans blocked, targeted analysis enabled"
