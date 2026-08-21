@@ -24,6 +24,7 @@ RUN \
     apt-get install -y \
       tzdata \
       curl \
+      jq \
       xmlstarlet \
       uuid-runtime \
       vainfo \
